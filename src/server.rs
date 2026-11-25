@@ -5,16 +5,18 @@ use std::{
     os::fd::AsRawFd,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::Instant,
 };
 
-use tokio::{io::Interest, net::UdpSocket};
+use tokio::{io::Interest, net::UdpSocket, task::JoinSet};
 
 use crate::{
     config::{self, FdbEntry},
     protocol::{self, EthernetHeader, VxlanHdr},
+    udp_batch::{BatchSender, Datagram},
+    underlay::Underlay,
 };
 
 /// Tunnel traffic statistics, similar to `ip -s link show` on Linux.
@@ -39,6 +41,12 @@ pub struct TunnelStats {
     pub tx_no_route: AtomicU64,
     /// TX: frames dropped because the BPF→TX channel was full.
     pub tx_chan_drops: AtomicU64,
+    pub tx_syscalls: AtomicU64,
+    pub tx_batch_calls: AtomicU64,
+    pub tx_batch_packets: AtomicU64,
+    pub tx_max_batch: AtomicU64,
+    pub transport_rebinds: AtomicU64,
+    pub transport_up: AtomicBool,
 }
 
 /// Maximum UDP datagram size: full 16-bit UDP length field.
@@ -53,9 +61,6 @@ const MAX_ETHER_BUF: usize = 9216;
 const SO_RCVBUF_SIZE: libc::c_int = 4 * 1024 * 1024;
 /// Socket send buffer size (4 MiB).
 const SO_SNDBUF_SIZE: libc::c_int = 4 * 1024 * 1024;
-
-/// Learned MAC entries expire after this duration.
-const LEARNED_MAC_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Default channel capacity between the BPF reader and TX handler.
 const DEFAULT_BPF_CHANNEL_CAP: usize = 2048;
@@ -89,19 +94,20 @@ pub struct Fdb {
     pub unicast: HashMap<[u8; 6], SocketAddr>,
     /// Flood list for broadcast / unknown-unicast / multicast.
     pub bum: Vec<SocketAddr>,
-    /// Source MAC → (remote VTEP IP, last seen time) learned from incoming
-    /// VXLAN packets.  Used for unicast forwarding (avoiding floods) and
-    /// split-horizon filtering (don't send a frame back to the VTEP that
-    /// originated it).  Entries expire after `LEARNED_MAC_TTL`.
-    pub learned: RwLock<HashMap<[u8; 6], (std::net::IpAddr, Instant)>>,
+    /// Learned destination socket address preserves receiving port and IPv6 scope.
+    pub learned: RwLock<HashMap<[u8; 6], (SocketAddr, Instant)>>,
     /// Maximum number of learned MAC entries.
     max_learned: usize,
     /// VXLAN destination port used when forwarding to learned peers.
     vxlan_port: u16,
+    peers: HashMap<std::net::IpAddr, SocketAddr>,
+    learning: bool,
+    restrict_peers: bool,
+    ageing_time: std::time::Duration,
 }
 
 impl Fdb {
-    fn new(entries: &[FdbEntry], max_learned: usize, vxlan_port: u16) -> Self {
+    fn new(entries: &[FdbEntry], server: &config::ServerConfig) -> Self {
         let mut unicast = HashMap::new();
         let mut bum = Vec::new();
         for entry in entries {
@@ -115,15 +121,28 @@ impl Fdb {
             unicast,
             bum,
             learned: RwLock::new(HashMap::new()),
-            max_learned,
-            vxlan_port,
+            max_learned: server.max_learned,
+            vxlan_port: server.destination_port,
+            peers: entries
+                .iter()
+                .map(|entry| (entry.dst.ip(), entry.dst))
+                .collect(),
+            learning: server.learning,
+            restrict_peers: server.restrict_peers,
+            ageing_time: std::time::Duration::from_secs(server.ageing_time_secs),
         }
     }
 
     /// Record the source MAC → remote VTEP IP from an incoming frame.
     fn learn(&self, src_mac: [u8; 6], peer: SocketAddr) {
+        if !self.learning || src_mac == [0; 6] || src_mac[0] & 1 != 0 || !self.accepts(peer) {
+            return;
+        }
         let mut table = self.learned.write().unwrap();
         let is_new = !table.contains_key(&src_mac);
+        if table.len() >= self.max_learned && is_new {
+            table.retain(|_, (_, ts)| ts.elapsed() < self.ageing_time);
+        }
         if table.len() >= self.max_learned && is_new {
             tracing::trace!(
                 mac = %config::format_mac(&src_mac),
@@ -134,7 +153,12 @@ impl Fdb {
             );
             return;
         }
-        table.insert(src_mac, (peer.ip(), Instant::now()));
+        let destination = self.peers.get(&peer.ip()).copied().unwrap_or_else(|| {
+            let mut destination = peer;
+            destination.set_port(self.vxlan_port);
+            destination
+        });
+        table.insert(src_mac, (destination, Instant::now()));
         if is_new {
             tracing::trace!(
                 mac = %config::format_mac(&src_mac),
@@ -145,11 +169,15 @@ impl Fdb {
         }
     }
 
+    fn accepts(&self, peer: SocketAddr) -> bool {
+        !self.restrict_peers || self.peers.contains_key(&peer.ip())
+    }
+
     /// Evict all expired entries.  Called periodically from the event loop.
     fn gc_learned(&self) {
         let mut table = self.learned.write().unwrap();
         let before = table.len();
-        table.retain(|_, (_, ts)| ts.elapsed() < LEARNED_MAC_TTL);
+        table.retain(|_, (_, ts)| ts.elapsed() < self.ageing_time);
         let evicted = before - table.len();
         if evicted > 0 {
             tracing::debug!(evicted, remaining = table.len(), "learned MAC GC");
@@ -174,10 +202,10 @@ impl Fdb {
         }
         // Learned unicast.
         let table = self.learned.read().unwrap();
-        if let Some(&(ip, ts)) = table.get(&dst_mac) {
-            if ts.elapsed() < LEARNED_MAC_TTL {
-                return FdbLookup::Learned(SocketAddr::new(ip, self.vxlan_port));
-            }
+        if let Some(&(destination, ts)) = table.get(&dst_mac)
+            && ts.elapsed() < self.ageing_time
+        {
+            return FdbLookup::Learned(destination);
         }
         // Unknown unicast — flood.
         FdbLookup::Static(&self.bum)
@@ -198,21 +226,19 @@ impl Fdb {
 /// TX path: feth recv → FDB lookup → VXLAN encap → UDP sendmsg to VTEP(s)
 pub struct VxlanServer {
     vni: u32,
-    socket: UdpSocket,
+    listen: SocketAddr,
+    underlay_interface: Option<String>,
     feth_io: feth_rs::feth_tokio::AsyncFethIO,
     fdb: Arc<Fdb>,
     stats: Arc<TunnelStats>,
     bpf_channel_cap: usize,
+    tx_batch_size: usize,
 }
 
 impl VxlanServer {
     /// Create a new server from the parsed config.
-    pub async fn bind(config: &config::Config) -> io::Result<Self> {
-        let socket = UdpSocket::bind(config.server.listen).await?;
-        set_sock_buf_size(socket.as_raw_fd());
-
-        let max_learned = config.interface.subnet_host_count();
-        let fdb = Fdb::new(&config.fdb, max_learned, config.server.listen.port());
+    pub fn new(config: &config::Config) -> io::Result<Self> {
+        let fdb = Fdb::new(&config.fdb, &config.server);
 
         tracing::info!(
             listen = %config.server.listen,
@@ -220,19 +246,25 @@ impl VxlanServer {
             feth = %config.interface.io.name(),
             bum_peers = fdb.bum.len(),
             unicast_entries = fdb.unicast.len(),
-            max_learned,
-            "vxlan server bound",
+            max_learned = config.server.max_learned,
+            underlay = ?config.server.underlay_interface,
+            "vxlan server configured",
         );
 
         let feth_io = feth_rs::feth_tokio::AsyncFethIO::open(&config.interface.io.name())?;
-        let bpf_channel_cap = config.server.bpf_channel_cap.unwrap_or(DEFAULT_BPF_CHANNEL_CAP);
+        let bpf_channel_cap = config
+            .server
+            .bpf_channel_cap
+            .unwrap_or(DEFAULT_BPF_CHANNEL_CAP);
         Ok(Self {
             vni: config.server.vni,
-            socket,
+            listen: config.server.listen,
+            underlay_interface: config.server.underlay_interface.clone(),
             feth_io,
             fdb: Arc::new(fdb),
             stats: Arc::new(TunnelStats::default()),
             bpf_channel_cap,
+            tx_batch_size: config.server.tx_batch_size,
         })
     }
 
@@ -246,111 +278,134 @@ impl VxlanServer {
         &self.stats
     }
 
-    /// Run the server, forwarding packets in both directions until cancelled.
-    ///
-    /// Spawns three concurrent tasks:
-    /// - **BPF task**: reads frames from feth (BPF), encapsulates and sends via UDP.
-    /// - **NDRV task**: reads UDP datagrams, decapsulates and injects into feth (NDRV).
-    /// - **GC task**: periodically evicts expired learned MAC entries.
-    pub async fn run(self) -> io::Result<()> {
-        let vni = self.vni;
-        let vxlan_hdr = VxlanHdr::new(vni);
-        let socket = Arc::new(self.socket);
-        let fdb = self.fdb;
-        let stats = self.stats;
-        let (bpf_reader, ndrv_writer) = self.feth_io.into_split();
-
-        // Channel between BPF reader and TX handler.
+    /// Keep feth, FDB and the BPF reader alive while rebuilding failed transports.
+    /// All spawned tasks are cancelled and joined before interface teardown.
+    pub async fn run(
+        self,
+        shutdown: impl std::future::Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        let vxlan_hdr = VxlanHdr::new(self.vni);
+        let (mut reader, writer) = self.feth_io.into_split();
         let (bpf_tx, mut bpf_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(self.bpf_channel_cap);
-
-        // BPF read task: drain frames from the BPF device as fast as possible.
-        let bpf_read_task = {
-            let mut reader = bpf_reader;
-            let stats = stats.clone();
-            tokio::spawn(async move {
-                let mut feth_buf = vec![0u8; MAX_ETHER_BUF];
-                loop {
-                    let n = reader.recv(&mut feth_buf).await?;
-                    if let Err(e) = bpf_tx.try_send(feth_buf[..n].to_vec()) {
-                        match e {
-                            tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                                stats.tx_chan_drops.fetch_add(1, Relaxed);
-                            }
-                            tokio::sync::mpsc::error::TrySendError::Closed(_) => break,
-                        }
-                    }
-                    // Drain remaining buffered BPF frames without waiting for I/O.
-                    while let Some(n) = reader.try_next_frame(&mut feth_buf)? {
-                        if let Err(e) = bpf_tx.try_send(feth_buf[..n].to_vec()) {
-                            match e {
-                                tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                                    stats.tx_chan_drops.fetch_add(1, Relaxed);
-                                }
-                                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
+        let mut tasks = JoinSet::new();
+        let read_stats = self.stats.clone();
+        tasks.spawn(async move {
+            let mut buffer = vec![0; MAX_ETHER_BUF];
+            loop {
+                let n = reader.recv(&mut buffer).await?;
+                enqueue_frame(&bpf_tx, &read_stats, &buffer[..n])?;
+                while let Some(n) = reader.try_next_frame(&mut buffer)? {
+                    enqueue_frame(&bpf_tx, &read_stats, &buffer[..n])?;
                 }
-                Ok(())
-            })
-        };
-
-        // TX task: receive frames from the channel and encapsulate into VXLAN.
-        let tx_task = {
-            let socket = socket.clone();
-            let fdb = fdb.clone();
-            let stats = stats.clone();
-            tokio::spawn(async move {
-                while let Some(frame) = bpf_rx.recv().await {
-                    Self::do_handle_tx(&socket, &fdb, &stats, &vxlan_hdr, &frame).await;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), io::Error>(())
+        });
+        let gc_fdb = self.fdb.clone();
+        tasks.spawn(async move {
+            let mut interval = tokio::time::interval(
+                (gc_fdb.ageing_time / 2).max(std::time::Duration::from_secs(1)),
+            );
+            loop {
+                interval.tick().await;
+                gc_fdb.gc_learned();
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), io::Error>(())
+        });
+        tokio::pin!(shutdown);
+        let result = loop {
+            let transport = Underlay::bind(self.listen, self.underlay_interface.as_deref());
+            match transport {
+                Ok((socket, underlay)) => {
+                    set_sock_buf_size(socket.as_raw_fd());
+                    self.stats.transport_up.store(true, Relaxed);
+                    let error = tokio::select! {
+                        result = &mut shutdown => break result,
+                        result = tasks.join_next() => break task_result(result),
+                        result = Self::tx_loop(&socket, &self.fdb, &self.stats, &vxlan_hdr, self.tx_batch_size, &mut bpf_rx) => result,
+                        result = Self::rx_loop(&socket, &underlay, &writer, &self.fdb, &self.stats, self.vni) => result,
+                        result = underlay.monitor() => result,
+                    };
+                    tracing::warn!(error = ?error.err(), "rebuilding UDP transport; retaining feth and FDB");
                 }
-                Ok(())
-            })
-        };
-
-        // NDRV task: UDP → feth (RX path / decapsulation)
-        let ndrv_task = {
-            let socket = socket.clone();
-            let fdb = fdb.clone();
-            let stats = stats.clone();
-            let writer = ndrv_writer;
-            tokio::spawn(async move {
-                let mut udp_buf = vec![0u8; MAX_UDP_BUF];
-                loop {
-                    socket.readable().await?;
-                    // Drain all queued datagrams before re-polling.
-                    loop {
-                        match socket.try_recv_from(&mut udp_buf) {
-                            Ok((n, peer)) => {
-                                Self::do_handle_rx(&writer, &fdb, &stats, vni, &udp_buf[..n], peer);
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) => return Err(e),
-                        }
-                    }
+                Err(error) => {
+                    tracing::warn!(%error, "underlay unavailable; waiting to bind UDP transport");
                 }
-            })
+            }
+            self.stats.transport_up.store(false, Relaxed);
+            self.stats.transport_rebinds.fetch_add(1, Relaxed);
+            // Bounded retry rate; the BPF queue drops excess frames while offline.
+            tokio::select! {
+                result = &mut shutdown => break result,
+                result = tasks.join_next() => break task_result(result),
+                () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+            }
         };
+        self.stats.transport_up.store(false, Relaxed);
+        tasks.shutdown().await;
+        result
+    }
 
-        // GC task: periodic cleanup of expired learned MAC entries.
-        let gc_task = {
-            let fdb = fdb.clone();
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(LEARNED_MAC_TTL / 2);
-                loop {
-                    interval.tick().await;
-                    fdb.gc_learned();
+    async fn tx_loop(
+        socket: &UdpSocket,
+        fdb: &Fdb,
+        stats: &TunnelStats,
+        header: &VxlanHdr,
+        batch_size: usize,
+        receiver: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> io::Result<()> {
+        let mut sender = BatchSender::new();
+        let mut frames = Vec::with_capacity(batch_size);
+        tracing::info!(batch_size, native = sender.enabled(), "UDP TX ready");
+        while receiver.recv_many(&mut frames, batch_size).await != 0 {
+            // Keep each batch on one VTEP so a failed destination cannot discard
+            // packets belonging to other peers in the same syscall.
+            let mut destinations: HashMap<SocketAddr, Vec<Datagram<'_>>> = HashMap::new();
+            for frame in &frames {
+                let Ok((eth, _)) = EthernetHeader::from_bytes(frame) else {
+                    continue;
+                };
+                let lookup = fdb.lookup(eth.dst_mac);
+                if lookup.as_slice().is_empty() {
+                    stats.tx_no_route.fetch_add(1, Relaxed);
                 }
-            })
-        };
+                for &destination in lookup.as_slice() {
+                    destinations
+                        .entry(destination)
+                        .or_default()
+                        .push(Datagram { frame, destination });
+                }
+            }
+            for packets in destinations.values() {
+                for chunk in packets.chunks(batch_size) {
+                    Self::send_pending(socket, stats, header, &mut sender, chunk).await?;
+                }
+            }
+            frames.clear();
+        }
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "BPF reader stopped",
+        ))
+    }
 
-        tokio::select! {
-            result = bpf_read_task => result.expect("bpf read task panicked"),
-            result = tx_task => result.expect("tx task panicked"),
-            result = ndrv_task => result.expect("ndrv task panicked"),
-            _ = gc_task => Ok(()),
+    async fn rx_loop(
+        socket: &UdpSocket,
+        underlay: &Underlay,
+        writer: &feth_rs::feth_tokio::NdrvWriter,
+        fdb: &Fdb,
+        stats: &TunnelStats,
+        vni: u32,
+    ) -> io::Result<()> {
+        let mut buffer = vec![0; MAX_UDP_BUF];
+        loop {
+            let packet = underlay.recv(socket, &mut buffer).await?;
+            if !underlay.accepts(&packet) {
+                stats.rx_drops.fetch_add(1, Relaxed);
+                continue;
+            }
+            Self::do_handle_rx(writer, fdb, stats, vni, &buffer[..packet.len], packet.peer);
         }
     }
 
@@ -364,6 +419,10 @@ impl VxlanServer {
         data: &[u8],
         peer: SocketAddr,
     ) {
+        if !fdb.accepts(peer) {
+            stats.rx_drops.fetch_add(1, Relaxed);
+            return;
+        }
         let Ok((vxlan, inner_frame)) = VxlanHdr::from_bytes(data) else {
             stats.rx_invalid.fetch_add(1, Relaxed);
             return;
@@ -379,7 +438,7 @@ impl VxlanServer {
             return;
         }
 
-        // Learn source MAC → remote VTEP for split-horizon filtering.
+        // Learn the source MAC only from accepted VTEPs.
         if let Ok((eth, _)) = EthernetHeader::from_bytes(inner_frame) {
             fdb.learn(eth.src_mac, peer);
         }
@@ -394,121 +453,111 @@ impl VxlanServer {
         stats.rx_bytes.fetch_add(inner_frame.len() as u64, Relaxed);
     }
 
-    /// Handle an outgoing frame from feth: FDB lookup → VXLAN encap → sendmsg.
-    ///
-    /// Uses `sendmsg` with `iovec` to scatter-gather the VXLAN header and
-    /// inner frame, avoiding a copy into a contiguous buffer.
-    async fn do_handle_tx(
+    /// Send queued datagrams, retrying only the unsent suffix after partial
+    /// progress. EAGAIN clears Tokio readiness and waits, rather than dropping.
+    async fn send_pending(
         socket: &UdpSocket,
-        fdb: &Fdb,
         stats: &TunnelStats,
         vxlan_hdr: &VxlanHdr,
-        frame: &[u8],
-    ) {
-        if frame.len() < protocol::ETH_HEADER_LEN {
-            return;
-        }
-
-        let dst_mac = match EthernetHeader::from_bytes(frame) {
-            Ok((eth, _)) => eth.dst_mac,
-            Err(_) => return,
-        };
-
-        let result = fdb.lookup(dst_mac);
-        let destinations = result.as_slice();
-        if destinations.is_empty() {
-            stats.tx_no_route.fetch_add(1, Relaxed);
-            return;
-        }
-
+        sender: &mut BatchSender,
+        packets: &[Datagram<'_>],
+    ) -> io::Result<()> {
         let hdr_bytes = vxlan_hdr.as_bytes();
-        socket.writable().await.ok();
-
-        for &remote in destinations {
+        let mut offset = 0;
+        while offset < packets.len() {
+            let readiness =
+                tokio::time::timeout(std::time::Duration::from_secs(3), socket.writable())
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "UDP socket stayed unwritable",
+                        ))
+                    });
+            if let Err(error) = readiness {
+                stats
+                    .tx_errors
+                    .fetch_add((packets.len() - offset) as u64, Relaxed);
+                tracing::warn!(%error, "UDP writable wait failed; requesting transport rebuild");
+                return Err(error);
+            }
+            let attempted = sender.attempt_len(packets.len() - offset);
             let result = socket.try_io(Interest::WRITABLE, || {
-                sendmsg_udp(socket.as_raw_fd(), &[hdr_bytes, frame], remote)
+                stats.tx_syscalls.fetch_add(1, Relaxed);
+                stats.tx_max_batch.fetch_max(attempted as u64, Relaxed);
+                if attempted > 1 {
+                    stats.tx_batch_calls.fetch_add(1, Relaxed);
+                }
+                sender.send(socket.as_raw_fd(), hdr_bytes, &packets[offset..])
             });
-
             match result {
                 Ok(n) => {
-                    stats.tx_packets.fetch_add(1, Relaxed);
-                    stats.tx_bytes.fetch_add(n as u64, Relaxed);
+                    stats.tx_packets.fetch_add(n as u64, Relaxed);
+                    let bytes: usize = packets[offset..offset + n]
+                        .iter()
+                        .map(|p| p.frame.len())
+                        .sum();
+                    stats.tx_bytes.fetch_add(bytes as u64, Relaxed);
+                    if attempted > 1 {
+                        stats.tx_batch_packets.fetch_add(n as u64, Relaxed);
+                    }
+                    offset += n;
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        dst = %config::format_mac(&dst_mac),
-                        remote = %remote,
-                        "failed to send vxlan datagram",
-                    );
-                    stats.tx_errors.fetch_add(1, Relaxed);
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => {
+                    // A fatal native error may not report its partially sent
+                    // prefix. Do not retry the whole batch and create duplicates.
+                    stats
+                        .tx_errors
+                        .fetch_add((packets.len() - offset) as u64, Relaxed);
+                    tracing::warn!(%error, remaining=packets.len()-offset, "VXLAN UDP send failed");
+                    if requires_transport_restart(&error) {
+                        return Err(error);
+                    }
+                    break;
                 }
             }
         }
+        Ok(())
     }
 }
 
-/// Opaque storage large enough for either `sockaddr_in` or `sockaddr_in6`.
-union SockAddrStorage {
-    v4: libc::sockaddr_in,
-    v6: libc::sockaddr_in6,
+fn requires_transport_restart(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EADDRNOTAVAIL | libc::ENETDOWN | libc::ENXIO | libc::ENODEV | libc::EBADF)
+    )
 }
 
-/// Send a UDP datagram from exactly two buffers (header + payload) via `sendmsg(2)`.
-fn sendmsg_udp(fd: std::os::fd::RawFd, slices: &[&[u8]; 2], dest: SocketAddr) -> io::Result<usize> {
-    let iov = [
-        libc::iovec {
-            iov_base: slices[0].as_ptr() as *mut libc::c_void,
-            iov_len: slices[0].len(),
-        },
-        libc::iovec {
-            iov_base: slices[1].as_ptr() as *mut libc::c_void,
-            iov_len: slices[1].len(),
-        },
-    ];
+fn task_result(result: Option<Result<io::Result<()>, tokio::task::JoinError>>) -> io::Result<()> {
+    match result {
+        Some(Ok(Err(error))) => Err(error),
+        Some(Err(error)) => Err(io::Error::other(error)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "forwarding task unexpectedly stopped",
+        )),
+    }
+}
 
-    let mut storage: SockAddrStorage = unsafe { std::mem::zeroed() };
-    let addr_len = match dest {
-        SocketAddr::V4(v4) => {
-            storage.v4 = libc::sockaddr_in {
-                sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
-                sin_family: libc::AF_INET as u8,
-                sin_port: v4.port().to_be(),
-                sin_addr: libc::in_addr {
-                    s_addr: u32::from(*v4.ip()).to_be(),
-                },
-                sin_zero: [0; 8],
-            };
-            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+fn enqueue_frame(
+    sender: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    stats: &TunnelStats,
+    frame: &[u8],
+) -> io::Result<()> {
+    match sender.try_send(frame.to_vec()) {
+        Ok(()) => Ok(()),
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            stats.tx_chan_drops.fetch_add(1, Relaxed);
+            Ok(())
         }
-        SocketAddr::V6(v6) => {
-            storage.v6 = libc::sockaddr_in6 {
-                sin6_len: std::mem::size_of::<libc::sockaddr_in6>() as u8,
-                sin6_family: libc::AF_INET6 as u8,
-                sin6_port: v6.port().to_be(),
-                sin6_flowinfo: v6.flowinfo(),
-                sin6_addr: libc::in6_addr {
-                    s6_addr: v6.ip().octets(),
-                },
-                sin6_scope_id: v6.scope_id(),
-            };
-            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "TX queue closed"))
         }
-    };
-
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = std::ptr::addr_of_mut!(storage).cast::<libc::c_void>();
-    msg.msg_namelen = addr_len;
-    msg.msg_iov = iov.as_ptr().cast_mut();
-    msg.msg_iovlen = iov.len() as _;
-
-    // Safety: all pointers (iov, storage) are valid stack references for the
-    // duration of the sendmsg syscall.
-    let ret = unsafe { libc::sendmsg(fd, &msg, 0) };
-    if ret < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(ret as usize)
     }
 }
 
@@ -536,5 +585,151 @@ fn set_sock_buf_size(fd: std::os::fd::RawFd) {
                 "failed to set socket buffer size, using default",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod batching_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn partial_send_and_eintr_do_not_duplicate_or_drop_datagrams() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut sender = BatchSender::partial_and_interrupted_for_test();
+        let frames: Vec<_> = (0..8u8).map(|i| vec![i; 32]).collect();
+        let packets: Vec<_> = frames
+            .iter()
+            .map(|frame| Datagram {
+                frame,
+                destination: receiver.local_addr().unwrap(),
+            })
+            .collect();
+        let stats = TunnelStats::default();
+        let header = VxlanHdr::new(100);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            VxlanServer::send_pending(&socket, &stats, &header, &mut sender, &packets),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut buf = [0u8; 256];
+        for frame in &frames {
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(&buf[..8], header.as_bytes());
+            assert_eq!(&buf[8..n], frame);
+        }
+        assert!(
+            matches!(receiver.try_recv(&mut buf), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(stats.tx_packets.load(Relaxed), 8);
+        assert_eq!(stats.tx_errors.load(Relaxed), 0);
+        assert!(stats.tx_syscalls.load(Relaxed) > 8);
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn unreachable_peer_does_not_require_transport_rebuild() {
+        assert!(!requires_transport_restart(&io::Error::from_raw_os_error(
+            libc::EHOSTUNREACH
+        )));
+        assert!(!requires_transport_restart(&io::Error::from_raw_os_error(
+            libc::ENETUNREACH
+        )));
+        assert!(!requires_transport_restart(&io::Error::from_raw_os_error(
+            libc::EMSGSIZE
+        )));
+        assert!(requires_transport_restart(&io::Error::from_raw_os_error(
+            libc::ENODEV
+        )));
+    }
+
+    #[tokio::test]
+    async fn removed_bind_address_exits_tx_instead_of_logging_and_continuing() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stats = TunnelStats::default();
+        let header = VxlanHdr::new(100);
+        let packet = || Datagram {
+            frame: b"test frame",
+            destination: "127.0.0.1:4789".parse().unwrap(),
+        };
+        let mut sender = BatchSender::missing_address_for_test();
+        let result =
+            VxlanServer::send_pending(&socket, &stats, &header, &mut sender, &[packet(), packet()])
+                .await;
+        assert_eq!(
+            result.unwrap_err().raw_os_error(),
+            Some(libc::EADDRNOTAVAIL)
+        );
+        assert_eq!(stats.tx_syscalls.load(Relaxed), 1);
+        assert_eq!(stats.tx_errors.load(Relaxed), 2);
+        assert_eq!(stats.tx_packets.load(Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod fdb_tests {
+    use super::*;
+
+    fn settings() -> config::ServerConfig {
+        serde_yaml::from_str(
+            "listen: '0.0.0.0:4789'\nvni: 100\nmax_learned: 1\nrestrict_peers: true",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn learning_uses_configured_peer_port_and_filters_sources() {
+        let mut settings = settings();
+        let peer = "192.0.2.1:8472".parse().unwrap();
+        let fdb = Fdb::new(
+            &[FdbEntry {
+                mac: [0; 6],
+                dst: peer,
+            }],
+            &settings,
+        );
+        let mac = [2, 0, 0, 0, 0, 1];
+        fdb.learn(mac, "192.0.2.9:55555".parse().unwrap());
+        assert!(fdb.learned.read().unwrap().is_empty());
+        fdb.learn(mac, "192.0.2.1:55555".parse().unwrap());
+        assert_eq!(fdb.lookup(mac).as_slice(), &[peer]);
+        fdb.learn([0xff; 6], peer);
+        fdb.learn([0; 6], peer);
+        fdb.learn([2, 0, 0, 0, 0, 2], peer);
+        assert_eq!(fdb.learned.read().unwrap().len(), 1);
+        settings.learning = false;
+        let disabled = Fdb::new(&[], &settings);
+        disabled.learn(mac, peer);
+        assert!(disabled.learned.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dynamic_ipv6_learning_preserves_scope_and_expired_entries_release_capacity() {
+        let mut settings = settings();
+        settings.restrict_peers = false;
+        settings.destination_port = 8472;
+        let fdb = Fdb::new(&[], &settings);
+        let mac = [2, 0, 0, 0, 0, 1];
+        let incoming = "[fe80::1%7]:55555".parse().unwrap();
+        let destination: SocketAddr = "[fe80::1%7]:8472".parse().unwrap();
+        fdb.learn(mac, incoming);
+        assert_eq!(fdb.lookup(mac).as_slice(), &[destination]);
+        fdb.learned.write().unwrap().get_mut(&mac).unwrap().1 =
+            Instant::now().checked_sub(fdb.ageing_time).unwrap();
+        assert_eq!(fdb.lookup(mac).as_slice(), []);
+        let other = [2, 0, 0, 0, 0, 2];
+        fdb.learn(other, incoming);
+        assert_eq!(fdb.lookup(other).as_slice(), &[destination]);
+        assert!(!fdb.learned.read().unwrap().contains_key(&mac));
     }
 }

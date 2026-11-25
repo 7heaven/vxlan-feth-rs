@@ -1,0 +1,20 @@
+server:
+  listen: "192.0.2.2:4789"
+  vni: 100
+  api: "/path/to/vxlan-feth-rs/inspect.sock"
+
+interface:
+  io:
+    unit: 101
+    mtu: 1500
+    mac: "02:aa:bb:00:01:01"
+  ip:
+    unit: 100
+    # Bootstrap only: the runner removes this and starts DHCP immediately.
+    address: "198.51.100.2/24"
+    mtu: 1500
+    mac: "02:aa:bb:00:01:00"
+
+fdb:
+  - mac: "00:00:00:00:00:00"
+    dst: "192.0.2.1:4789"

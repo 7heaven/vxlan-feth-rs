@@ -1,0 +1,165 @@
+#!/bin/sh
+# Homebrew/launchd supervisor. Network settings come from the server YAML.
+set -eu
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+config=${1:?config path required}
+binary=${2:?binary path required}
+local_ip= api= ip_if= io_if= ip_mac= io_mac= bootstrap_ip=
+child=
+own_interfaces=0
+
+log() { echo "$(/bin/date '+%Y-%m-%d %H:%M:%S') $*"; }
+
+if [ "$(/usr/bin/id -u)" -ne 0 ]; then
+  echo "This service requires root: sudo brew services start vxlan-feth" >&2
+  exit 1
+fi
+settings=$("$binary" service-settings "$config")
+# Parse data only. Do not eval YAML-derived output as shell code.
+while IFS='=' read -r key value; do
+  case "$key" in
+    local_ip) local_ip=$value;; api) api=$value;;
+    ip_if) ip_if=$value;; io_if) io_if=$value;;
+    ip_mac) ip_mac=$value;; io_mac) io_mac=$value;;
+    bootstrap_ip) bootstrap_ip=$value;;
+    *) echo "Unknown supervisor setting: $key" >&2; exit 1;;
+  esac
+done <<EOF
+$settings
+EOF
+test -n "$local_ip" && test -n "$api" && test -n "$ip_if" && test -n "$io_if"
+
+owned_interface() {
+  status=$(/sbin/ifconfig "$1" 2>/dev/null) || return 1
+  echo "$status" | /usr/bin/grep -q "ether $2" || return 1
+}
+
+network_signature() {
+  # Include Tailscale's interface index: the same utun name/address can be
+  # recreated while the previous UDP socket still retains stale routing state.
+  tail_if=$(/sbin/ifconfig -a | /usr/bin/awk -v ip="$local_ip" '
+    /^[^ \t]/ { iface=$1; sub(/:$/, "", iface) }
+    $1 == "inet" && $2 == ip { print iface; exit }')
+  test -n "$tail_if" || return 1
+  tail_status=$(/sbin/ifconfig -v "$tail_if" 2>/dev/null) || return 1
+  echo "$tail_status" | /usr/bin/head -1 | /usr/bin/grep -q '<UP,' || return 1
+  route=$(/sbin/route -n get default 2>/dev/null) ||
+    route=$(/sbin/route -n get -inet6 default 2>/dev/null) || return 1
+  default_if=$(echo "$route" | /usr/bin/awk '$1 == "interface:" {print $2; exit}')
+  case "$default_if" in ''|"$ip_if"|"$io_if") return 1;; esac
+  echo "$tail_status" | /usr/bin/head -1
+  echo "$route" | /usr/bin/awk '$1 == "gateway:" || $1 == "interface:"'
+  # Detect new addresses on the same physical interface, without reacting to
+  # changing route expiry timers or our own DHCP-created feth routes.
+  /sbin/ifconfig -v "$default_if" 2>/dev/null |
+    /usr/bin/awk 'NR == 1 || $1 == "inet" || $1 == "inet6"'
+}
+
+cleanup() {
+  trap - EXIT INT TERM
+  if [ "$own_interfaces" = 1 ]; then
+    /usr/sbin/ipconfig set "$ip_if" NONE 2>/dev/null || true
+    /usr/sbin/ipconfig set "$ip_if" NONE-V6 2>/dev/null || true
+  fi
+  if [ -n "$child" ]; then
+    # A stalled/stopped worker must not prevent launchd from replacing it.
+    kill -CONT "$child" 2>/dev/null || true
+    kill -INT "$child" 2>/dev/null || true
+    i=0
+    while kill -0 "$child" 2>/dev/null && [ "$i" -lt 20 ]; do sleep 0.2; i=$((i+1)); done
+    kill -TERM "$child" 2>/dev/null || true
+    i=0
+    while kill -0 "$child" 2>/dev/null && [ "$i" -lt 10 ]; do sleep 0.2; i=$((i+1)); done
+    kill -KILL "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  if [ "$own_interfaces" = 1 ]; then
+    if owned_interface "$ip_if" "$ip_mac"; then /sbin/ifconfig "$ip_if" destroy 2>/dev/null || true; fi
+    if owned_interface "$io_if" "$io_mac"; then /sbin/ifconfig "$io_if" destroy 2>/dev/null || true; fi
+  fi
+  log "VXLAN service stopped; managed interfaces cleaned up"
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+
+log "Waiting for stable Tailscale/underlay networking ($local_ip)"
+previous=
+while :; do
+  baseline=$(network_signature || true)
+  if [ -n "$baseline" ] && [ "$baseline" = "$previous" ]; then break; fi
+  previous=$baseline
+  sleep 2
+done
+
+for iface in "$ip_if" "$io_if"; do
+  if /sbin/ifconfig "$iface" >/dev/null 2>&1; then
+    if [ "$iface" = "$ip_if" ]; then expected=$ip_mac; else expected=$io_mac; fi
+    if ! owned_interface "$iface" "$expected"; then
+      log "Refusing to replace unrelated interface $iface"
+      exit 1
+    fi
+  fi
+done
+
+log "Network ready; starting VXLAN"
+own_interfaces=1
+"$binary" server up "$config" &
+child=$!
+i=0
+until "$binary" inspect -s "$api" stats >/dev/null 2>&1; do
+  if ! kill -0 "$child" 2>/dev/null || [ "$i" -ge 30 ]; then log "VXLAN did not become ready"; exit 1; fi
+  sleep 0.2
+  i=$((i+1))
+done
+for iface in "$ip_if" "$io_if"; do
+  for cap in -txcsum -rxcsum -tso4 -tso6 -lro; do /sbin/ifconfig "$iface" "$cap" 2>/dev/null || true; done
+done
+/sbin/ifconfig "$ip_if" inet "$bootstrap_ip" -alias
+/usr/sbin/ipconfig set "$ip_if" DHCP
+/usr/sbin/ipconfig set "$ip_if" AUTOMATIC-V6
+log "IPv4 DHCP and IPv6 automatic configuration started on $ip_if; VXLAN PID $child"
+
+ticks=0
+lease_seen=0
+lease_misses=0
+probe_armed=0
+probe_misses=0
+probe_target=
+while kill -0 "$child" 2>/dev/null; do
+  sleep 2
+  current=$(network_signature || true)
+  if [ "$current" != "$baseline" ]; then
+    log "Network signature changed; rebuilding VXLAN after networking stabilizes"
+    exit 1
+  fi
+  ticks=$((ticks+1))
+  addr=$(/usr/sbin/ipconfig getifaddr "$ip_if" 2>/dev/null || true)
+  if [ -n "$addr" ]; then
+    lease_seen=1
+    lease_misses=0
+  elif [ "$lease_seen" = 1 ]; then
+    lease_misses=$((lease_misses+1))
+    if [ "$lease_misses" -ge 3 ]; then log "DHCP address disappeared; rebuilding VXLAN"; exit 1; fi
+  fi
+  if [ $((ticks % 5)) -eq 0 ] && [ -n "$addr" ]; then
+    target=$(/usr/sbin/ipconfig getoption "$ip_if" router 2>/dev/null | /usr/bin/awk 'NR == 1 {print $1}' || true)
+    if [ -n "$target" ]; then
+      if [ "$target" != "$probe_target" ]; then probe_target=$target; probe_armed=0; probe_misses=0; fi
+      if /sbin/ping -n -q -b "$ip_if" -S "$addr" -c 1 -t 2 -W 1000 "$target" >/dev/null 2>&1; then
+        if [ "$probe_armed" = 0 ]; then log "LAN health check enabled for DHCP gateway $target"; fi
+        probe_armed=1
+        probe_misses=0
+      elif [ "$probe_armed" = 1 ]; then
+        probe_misses=$((probe_misses+1))
+        log "LAN health check failed ($probe_misses/3)"
+        if [ "$probe_misses" -ge 3 ]; then log "LAN path stalled; rebuilding VXLAN"; exit 1; fi
+      fi
+    fi
+  fi
+done
+set +e
+wait "$child"
+result=$?
+set -e
+log "VXLAN process exited with status $result"
+exit "$result"

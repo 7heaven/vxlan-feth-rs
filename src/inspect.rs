@@ -9,7 +9,7 @@ use crate::{
     server::{Fdb, TunnelStats},
 };
 
-pub const DEFAULT_SOCK_PATH: &str = "/tmp/vxlan-feth.sock";
+pub const DEFAULT_SOCK_PATH: &str = "/var/run/vxlan-feth/feth100.sock";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FdbUnicastEntry {
@@ -46,6 +46,18 @@ pub struct StatsInfo {
     pub tx_errors: u64,
     pub tx_no_route: u64,
     pub tx_chan_drops: u64,
+    #[serde(default)]
+    pub tx_syscalls: u64,
+    #[serde(default)]
+    pub tx_batch_calls: u64,
+    #[serde(default)]
+    pub tx_batch_packets: u64,
+    #[serde(default)]
+    pub tx_max_batch: u64,
+    #[serde(default)]
+    pub transport_rebinds: u64,
+    #[serde(default)]
+    pub transport_up: bool,
 }
 
 #[tarpc::service]
@@ -61,6 +73,7 @@ struct InspectServer {
     stats: Arc<TunnelStats>,
 }
 
+#[allow(clippy::unused_async_trait_impl)] // tarpc RPC methods intentionally return ready responses.
 impl Inspect for InspectServer {
     async fn get_fdb(self, _: Context) -> FdbInfo {
         let unicast = self
@@ -107,21 +120,107 @@ impl Inspect for InspectServer {
             tx_errors: self.stats.tx_errors.load(Relaxed),
             tx_no_route: self.stats.tx_no_route.load(Relaxed),
             tx_chan_drops: self.stats.tx_chan_drops.load(Relaxed),
+            tx_syscalls: self.stats.tx_syscalls.load(Relaxed),
+            tx_batch_calls: self.stats.tx_batch_calls.load(Relaxed),
+            tx_batch_packets: self.stats.tx_batch_packets.load(Relaxed),
+            tx_max_batch: self.stats.tx_max_batch.load(Relaxed),
+            transport_rebinds: self.stats.transport_rebinds.load(Relaxed),
+            transport_up: self.stats.transport_up.load(Relaxed),
         }
     }
 }
 
-pub async fn serve(path: &Path, fdb: Arc<Fdb>, stats: Arc<TunnelStats>) -> std::io::Result<()> {
-    // Clean up stale socket file.
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
+/// Owns both the API lock and the socket inode. Never removes another instance's path.
+pub struct SocketGuard {
+    path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+    _lock: std::fs::File,
+}
 
-    let mut incoming =
-        tarpc::serde_transport::unix::listen(path, tarpc::tokio_serde::formats::Json::default)
-            .await?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
-    tracing::info!(path = %path.display(), "inspect API listening");
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(metadata) = std::fs::symlink_metadata(&self.path)
+            && metadata.dev() == self.dev
+            && metadata.ino() == self.ino
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub fn bind(path: &Path) -> std::io::Result<(tokio::net::UnixListener, SocketGuard)> {
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    };
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "inspect socket is owned by another instance",
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "refusing to replace a non-socket or differently owned inspect path",
+                ));
+            }
+            match std::os::unix::net::UnixStream::connect(path) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    std::fs::remove_file(path)?;
+                }
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        "inspect socket is already active",
+                    ));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let listener = tokio::net::UnixListener::bind(path)?;
+    let metadata = std::fs::symlink_metadata(path)?;
+    let guard = SocketGuard {
+        path: path.to_owned(),
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        _lock: lock,
+    };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    Ok((listener, guard))
+}
+
+pub async fn serve(
+    listener: tokio::net::UnixListener,
+    fdb: Arc<Fdb>,
+    stats: Arc<TunnelStats>,
+) -> std::io::Result<()> {
+    let mut incoming = tarpc::serde_transport::unix::listen_on(
+        listener,
+        tarpc::tokio_serde::formats::Json::default,
+    )
+    .await?;
 
     while let Some(result) = incoming.next().await {
         match result {
@@ -151,4 +250,29 @@ pub async fn connect(path: &Path) -> std::io::Result<InspectClient> {
         tarpc::serde_transport::unix::connect(path, tarpc::tokio_serde::formats::Json::default)
             .await?;
     Ok(InspectClient::new(tarpc::client::Config::default(), transport).spawn())
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn refuses_active_or_non_socket_paths_and_reclaims_stale_sockets() {
+        let directory = std::env::temp_dir().join(format!("vxlan-api-test-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("inspect.sock");
+        std::fs::write(&path, "keep me").unwrap();
+        assert!(bind(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me");
+        std::fs::remove_file(&path).unwrap();
+        let old = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(old);
+        let (listener, guard) = bind(&path).unwrap();
+        assert!(bind(&path).is_err());
+        drop(listener);
+        drop(guard);
+        assert!(!path.exists());
+        std::fs::remove_file(directory.join("inspect.sock.lock")).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
 }

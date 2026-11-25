@@ -869,7 +869,7 @@ mod tests {
 
     #[test]
     fn test_vxlan_header_roundtrip() {
-        for vni in [0, 1, 100, 0xFFFFFF, 0x123456] {
+        for vni in [0, 1, 100, 0x00FF_FFFF, 0x0012_3456] {
             let hdr = VxlanHdr::new(vni);
             assert_eq!(hdr.vni(), vni);
             assert_eq!(hdr.flags() & VXLAN_HF_VNI, VXLAN_HF_VNI);

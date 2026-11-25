@@ -1,0 +1,44 @@
+class VxlanFeth < Formula
+  desc "Userspace VXLAN over a selected macOS network interface and feth"
+  homepage "https://github.com/realityone/vxlan-feth-rs"
+  version @@VERSION@@
+  license "Apache-2.0"
+
+@@ARTIFACTS@@
+
+  depends_on macos: :ventura
+
+  def install
+    bin.install "bin/vxlan-feth"
+    (etc/"vxlan-feth").install "vxlan-feth-example.yaml" => "config.yaml"
+    pkgshare.install "README.md", "build-info.json"
+  end
+
+  service do
+    run [opt_bin/"vxlan-feth", "server", "up", etc/"vxlan-feth/config.yaml"]
+    require_root true
+    keep_alive true
+    throttle_interval 10
+    stop_timeout 15
+    log_path var/"log/vxlan-feth.log"
+    error_log_path var/"log/vxlan-feth-error.log"
+    environment_variables RUST_LOG: "info", NO_COLOR: "1"
+  end
+
+  def caveats
+    <<~EOS
+      Edit #{etc}/vxlan-feth/config.yaml for this computer before starting.
+      Set the underlay interface, peer addresses and unused feth unit numbers.
+      Check: #{opt_bin}/vxlan-feth check #{etc}/vxlan-feth/config.yaml
+      Start: sudo brew services start vxlan-feth
+      Stop: sudo brew services stop vxlan-feth
+      Inspect: sudo #{opt_bin}/vxlan-feth inspect stats
+      Custom IP-side units use /var/run/vxlan-feth/feth<unit>.sock.
+    EOS
+  end
+
+  test do
+    assert_match "Userspace VXLAN", shell_output("#{bin}/vxlan-feth --help")
+    assert_match "Configuration valid", shell_output("#{bin}/vxlan-feth check #{etc}/vxlan-feth/config.yaml")
+  end
+end

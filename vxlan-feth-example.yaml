@@ -1,26 +1,45 @@
 server:
+  # Interface carrying UDP delivered to this Mac; no VPN integration.
+  underlay_interface: en0
   listen: "0.0.0.0:4789"
   vni: 100
-  # api: "/tmp/vxlan-feth.sock"  # Optional; inspect API unix socket path (default: /tmp/vxlan-feth.sock)
+  destination_port: 4789 # receive port for learned VTEPs absent from the static FDB
+  restrict_peers: true # filter source IPs from the FDB, ignoring UDP source ports
+  learning: true
+  max_learned: 4096
+  ageing_time_secs: 300
+  tx_batch_size: 64 # 1 always uses public sendmsg
+  # bpf_channel_cap: 2048
+  # api: /var/run/vxlan-feth/feth100.sock # default follows the IP-side unit
 
 interface:
   io:
     unit: 101
     mtu: 1450
-    # mac: "02:aa:bb:cc:dd:ee"  # Optional; random if omitted
   ip:
     unit: 100
-    address: "10.0.0.2/24"
-    mtu: 1450
-    # mac: "02:aa:bb:cc:dd:ee"  # Optional; random if omitted
+    mtu: 1450 # IPv4 underlay MTU 1500, no inner VLAN; IPv6 needs 1430
+    ipv4: none # unnumbered L2 endpoint; can be attached to a bridge
+    ipv6: none
+    # Static IPv4: ipv4: static, address: "10.0.0.2/24"
+    # DHCP: ipv4: dhcp (no bootstrap address); set a unique stable MAC below
+    # mac: "02:aa:bb:cc:dd:02"
+    # SLAAC/DHCPv6: ipv6: automatic
+    # Static IPv6: ipv6: static, address6: "fd00::2/64"
 
 fdb:
-  # BUM entry — flood broadcast/unknown-unicast/multicast to these VTEPs
+  # Replace with your remote VTEP. Repeat wildcard entries to flood to more peers.
   - mac: "00:00:00:00:00:00"
-    dst: "192.168.50.81:4789"
-  - mac: "00:00:00:00:00:00"
-    dst: "192.168.50.212:4789"
+    dst: "192.0.2.10:4789"
+  # - mac: "02:aa:bb:cc:dd:10"
+  #   dst: "192.0.2.10:4789"
 
-  # Static unicast entries — known MAC-to-VTEP mappings
-  # - mac: "46:69:54:77:86:17"
-  #   dst: "192.168.50.212:4789"
+# Optional end-to-end watchdog; requires overlay IPv4/IPv6 enabled above.
+# Choose a target known to answer ICMP through this feth, independent of DHCP.
+# Repeated failures exit the worker so a supervisor such as launchd restarts it.
+# health:
+#   target: "10.0.0.1"
+#   interval_secs: 10
+#   timeout_secs: 2
+#   failures: 3
+#   startup_grace_secs: 30

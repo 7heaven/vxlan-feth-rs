@@ -30,3 +30,19 @@ target
 
 # Config file
 vxlan-feth.yaml
+
+# Local runtime and packaging output
+/*.log
+/*.pid
+/inspect.sock
+/homebrew/*.tar.gz
+/homebrew/vxlan-feth-original.rb
+/homebrew/package/vxlan-feth
+/homebrew/package/source/
+
+/dist/
+**/__pycache__/
+
+# Machine-specific deployment configuration
+/config.local/
+/config.local.yaml

@@ -1,14 +1,15 @@
 pub mod config;
+mod health;
 pub mod inspect;
+mod interfaces;
 pub mod protocol;
 pub mod server;
+mod udp_batch;
+mod underlay;
 
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use feth_rs::builder::{Backend, FethBuilder, FethHandle};
-use feth_rs::feth::MacAddr;
-use feth_rs::ifconfig::IfconfigFeth;
 
 #[derive(Parser)]
 #[command(name = "vxlan-feth", about = "Userspace VXLAN tunnel over feth")]
@@ -19,6 +20,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Validate configuration without changing networking.
+    Check { config: PathBuf },
     /// Manage the VXLAN server.
     Server {
         #[command(subcommand)]
@@ -54,110 +57,37 @@ enum InspectQuery {
     Stats,
 }
 
-/// Result of setting up the feth interface pair.
-struct InterfaceSetup {
-    feth_io: FethHandle,
-    feth_ip: FethHandle,
-}
-
-/// Create and configure the feth pair from config using the ifconfig backend.
-fn setup_interfaces(
-    iface: &config::InterfaceConfig,
-) -> Result<InterfaceSetup, feth_rs::feth::Error> {
-    let io_cfg = &iface.io;
-    let ip_cfg = &iface.ip;
-    let io_name = io_cfg.name();
-    let ip_name = ip_cfg.name();
-
-    // Clean up any leftover interfaces first.
-    if let Ok(old) = IfconfigFeth::from_existing(&io_name) {
-        let _ = old.destroy();
-    }
-    if let Ok(old) = IfconfigFeth::from_existing(&ip_name) {
-        let _ = old.destroy();
-    }
-
-    tracing::info!(io = %io_name, ip = %ip_name, "creating feth pair");
-
-    let io_mac = io_cfg.mac.unwrap_or_else(MacAddr::random);
-    let ip_mac = ip_cfg.mac.unwrap_or_else(MacAddr::random);
-
-    let (addr, prefix) = ip_cfg
-        .parse_address()
-        .map_err(|e| feth_rs::feth::Error::InvalidName(e.to_string()))?;
-
-    // Create IP-side feth first (no peer needed).
-    let feth_ip = FethBuilder::new()
-        .backend(Backend::Ifconfig)
-        .unit(ip_cfg.unit)
-        .mac(ip_mac)
-        .addr(addr, prefix)
-        .mtu(ip_cfg.mtu)
-        .up()
-        .build()?;
-
-    // Create IO-side feth with peer pointing to IP side.
-    let feth_io = FethBuilder::new()
-        .backend(Backend::Ifconfig)
-        .unit(io_cfg.unit)
-        .peer(&ip_name)
-        .mac(io_mac)
-        .mtu(io_cfg.mtu)
-        .up()
-        .build()?;
-
-    tracing::info!(
-        ip_iface = %ip_name,
-        addr = %ip_cfg.address.as_deref().unwrap_or("none"),
-        io_mac = %io_mac,
-        ip_mac = %ip_mac,
-        "feth pair ready",
-    );
-
-    Ok(InterfaceSetup {
-        feth_io,
-        feth_ip,
-    })
-}
-
 async fn cmd_server_up(config_path: PathBuf) -> std::io::Result<()> {
     let config = config::Config::from_file(&config_path)?;
-    tracing::info!(path = %config_path.display(), "loaded config");
-
-    let iface_setup = setup_interfaces(&config.interface).map_err(std::io::Error::other)?;
-
-    let server = server::VxlanServer::bind(&config).await?;
-
-    // Start the inspect API.
-    let api_path = PathBuf::from(
-        config
-            .server
-            .api
-            .as_deref()
-            .unwrap_or(inspect::DEFAULT_SOCK_PATH),
-    );
-    {
-        let fdb = server.fdb().clone();
-        let stats = server.stats().clone();
-        tokio::spawn(async move {
-            if let Err(e) = inspect::serve(&api_path, fdb, stats).await {
-                tracing::error!(error = %e, "inspect API failed");
-            }
-        });
+    // Register termination handlers before making any networking changes.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "creating feth interfaces requires root",
+        ));
     }
-
-    let result = tokio::select! {
-        result = server.run() => result,
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("shutting down");
-            Ok(())
+    interfaces::prepare_runtime_dir()?;
+    let api_path = config.api_path();
+    let (listener, _api_guard) = inspect::bind(&api_path)?;
+    let mut interfaces = interfaces::Interfaces::create(&config.interface)?;
+    let server = server::VxlanServer::new(&config)?;
+    interfaces.configure_ip(&config.interface)?;
+    let fdb = server.fdb().clone();
+    let stats = server.stats().clone();
+    let ip_interface = config.interface.ip.name();
+    tracing::info!(path = %config_path.display(), api = %api_path.display(), "VXLAN forwarding started");
+    let shutdown = async {
+        tokio::select! {
+            _ = terminate.recv() => Ok(()),
+            _ = interrupt.recv() => Ok(()),
+            result = health::monitor(config.health.as_ref(), &ip_interface) => result,
+            result = inspect::serve(listener, fdb, stats) => result.and_then(|()| Err(std::io::Error::other("inspect listener stopped"))),
         }
     };
-
-    tracing::info!("tearing down feth interfaces");
-    let _ = iface_setup.feth_io.destroy();
-    let _ = iface_setup.feth_ip.destroy();
-
+    let result = server.run(shutdown).await;
+    tracing::info!("forwarding stopped; cleaning up owned interfaces");
     result
 }
 
@@ -208,6 +138,12 @@ async fn cmd_inspect(server: PathBuf, query: InspectQuery) -> std::io::Result<()
             );
             println!("    no-route: {}", stats.tx_no_route);
             println!("    chan-drops: {}", stats.tx_chan_drops);
+            println!("    transport-rebinds: {}", stats.transport_rebinds);
+            println!("    transport-up: {}", stats.transport_up);
+            println!(
+                "    send-syscalls: {}, multi-packet calls: {}, batched packets: {}, max batch: {}",
+                stats.tx_syscalls, stats.tx_batch_calls, stats.tx_batch_packets, stats.tx_max_batch
+            );
         }
     }
     Ok(())
@@ -225,6 +161,14 @@ async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Command::Check { config } => {
+            let cfg = config::Config::from_file(config)?;
+            println!(
+                "Configuration valid; inspect socket: {}",
+                cfg.api_path().display()
+            );
+            Ok(())
+        }
         Command::Server { action } => match action {
             ServerAction::Up { config } => cmd_server_up(config).await,
         },

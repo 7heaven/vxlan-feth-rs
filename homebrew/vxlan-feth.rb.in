@@ -10,8 +10,8 @@ class VxlanFeth < Formula
 
   def install
     bin.install "bin/vxlan-feth"
-    (etc/"vxlan-feth").install "vxlan-feth-example.yaml" => "config.yaml"
-    pkgshare.install "README.md", "build-info.json"
+    (etc/"vxlan-feth").install "vxlan-feth-multi-example.yaml" => "config.yaml"
+    pkgshare.install "README.md", "build-info.json", "vxlan-feth-example.yaml"
   end
 
   service do
@@ -32,8 +32,11 @@ class VxlanFeth < Formula
       Check: #{opt_bin}/vxlan-feth check #{etc}/vxlan-feth/config.yaml
       Start: sudo brew services start vxlan-feth
       Stop: sudo brew services stop vxlan-feth
-      Inspect: sudo #{opt_bin}/vxlan-feth inspect stats
-      Custom IP-side units use /var/run/vxlan-feth/feth<unit>.sock.
+      Networks: sudo #{opt_bin}/vxlan-feth inspect networks
+      Transports: sudo #{opt_bin}/vxlan-feth inspect transports
+      Inspect: sudo #{opt_bin}/vxlan-feth inspect stats --network lan-a
+      Multi-network configs default to /var/run/vxlan-feth/control.sock.
+      Legacy configs keep /var/run/vxlan-feth/feth<unit>.sock.
     EOS
   end
 

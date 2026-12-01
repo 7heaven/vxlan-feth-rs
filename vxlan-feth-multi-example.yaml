@@ -1,0 +1,57 @@
+# One process, one shared UDP socket, two isolated VXLAN networks.
+api: /var/run/vxlan-feth/control.sock
+
+transports:
+  uplink:
+    underlay_interface: en0 # replace with the interface carrying VXLAN UDP
+    listen: "0.0.0.0:4789" # IPv6: "[::]:4789"; keep all peers in this family
+
+networks:
+  - name: lan-a
+    transport: uplink
+    vni: 100
+    restrict_peers: true
+    learning: true
+    max_learned: 4096
+    ageing_time_secs: 300
+    tx_batch_size: 64 # 1 always uses public sendmsg
+    bpf_channel_cap: 2048 # independent TX frame queue
+    rx_channel_cap: 2048 # independent decapsulation queue
+    destination_port: 4789 # receive port for learned VTEPs not listed in this FDB
+    interface:
+      io: {unit: 101, mtu: 1450}
+      ip:
+        unit: 100
+        mtu: 1450
+        ipv4: none # use dhcp, or static with address: "10.100.0.2/24"
+        ipv6: none # use automatic, or static with address6: "fd00:100::2/64"
+        # dhcp_timeout_secs: 120 # initial lease wait, including before first success
+        # dhcp_retry_max_secs: 300 # cap for exponential DHCP retry waits
+        # mac: "02:aa:bb:00:01:02" # unique stable MAC for DHCP
+    fdb:
+      - mac: "00:00:00:00:00:00"
+        dst: "192.0.2.10:4789" # replace with the remote VTEP
+      # Add more wildcard entries to flood within VNI 100 only.
+    # Optional watchdog through lan-a's IP-side feth. Requires enabled overlay IP.
+    # A failure resets only lan-a's I/O/IP, retaining feth; transport outages pause probing.
+    # health:
+    #   target: "10.100.0.1"
+    #   startup_grace_secs: 30
+    #   interval_secs: 10
+    #   timeout_secs: 2
+    #   failures: 3
+
+  - name: lan-b
+    transport: uplink
+    vni: 200
+    restrict_peers: true
+    interface:
+      io: {unit: 201, mtu: 1450}
+      ip:
+        unit: 200
+        mtu: 1450
+        ipv4: none
+        ipv6: none
+    fdb:
+      - mac: "00:00:00:00:00:00"
+        dst: "192.0.2.20:4789" # can also be the same VTEP as lan-a, with another VNI

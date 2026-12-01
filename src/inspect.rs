@@ -4,10 +4,9 @@ use futures::{StreamExt, future};
 use serde::{Deserialize, Serialize};
 use tarpc::{context::Context, server::Channel};
 
-use crate::{
-    config,
-    server::{Fdb, TunnelStats},
-};
+use crate::{config, runtime::Registry};
+
+pub const CONTROL_SOCK_PATH: &str = "/var/run/vxlan-feth/control.sock";
 
 pub const DEFAULT_SOCK_PATH: &str = "/var/run/vxlan-feth/feth100.sock";
 
@@ -58,75 +57,156 @@ pub struct StatsInfo {
     pub transport_rebinds: u64,
     #[serde(default)]
     pub transport_up: bool,
+    #[serde(default)]
+    pub rx_chan_drops: u64,
+    #[serde(default)]
+    pub tx_stale_drops: u64,
+    #[serde(default)]
+    pub network_restarts: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkInfo {
+    pub name: String,
+    pub transport: String,
+    pub vni: u32,
+    pub ip_interface: String,
+    pub io_interface: String,
+    pub up: bool,
+    pub transport_up: bool,
+    pub restarts: u64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransportInfo {
+    pub name: String,
+    pub listen: String,
+    pub underlay_interface: Option<String>,
+    pub up: bool,
+    pub rebinds: u64,
+    pub rx_invalid: u64,
+    pub rx_drops: u64,
+    pub rx_unknown_vni: u64,
 }
 
 #[tarpc::service]
 pub trait Inspect {
-    async fn get_fdb() -> FdbInfo;
-    async fn get_learned() -> Vec<LearnedEntry>;
-    async fn get_stats() -> StatsInfo;
+    async fn get_networks() -> Vec<NetworkInfo>;
+    async fn get_transports() -> Vec<TransportInfo>;
+    async fn get_fdb(network: Option<String>) -> Result<FdbInfo, String>;
+    async fn get_learned(network: Option<String>) -> Result<Vec<LearnedEntry>, String>;
+    async fn get_stats(network: Option<String>) -> Result<StatsInfo, String>;
 }
 
 #[derive(Clone)]
 struct InspectServer {
-    fdb: Arc<Fdb>,
-    stats: Arc<TunnelStats>,
+    registry: Arc<Registry>,
 }
 
 #[allow(clippy::unused_async_trait_impl)] // tarpc RPC methods intentionally return ready responses.
 impl Inspect for InspectServer {
-    async fn get_fdb(self, _: Context) -> FdbInfo {
-        let unicast = self
-            .fdb
-            .unicast
-            .iter()
-            .map(|(mac, dst)| FdbUnicastEntry {
-                mac: config::format_mac(mac).to_string(),
-                dst: dst.to_string(),
-            })
-            .collect();
-        let bum = self
-            .fdb
-            .bum
-            .iter()
-            .map(|dst| FdbBumEntry {
-                dst: dst.to_string(),
-            })
-            .collect();
-        FdbInfo { unicast, bum }
-    }
-
-    async fn get_learned(self, _: Context) -> Vec<LearnedEntry> {
-        let table = self.fdb.learned.read().unwrap();
-        table
-            .iter()
-            .map(|(mac, (ip, ts))| LearnedEntry {
-                mac: config::format_mac(mac).to_string(),
-                peer_ip: ip.to_string(),
-                age_secs: ts.elapsed().as_secs(),
+    async fn get_networks(self, _: Context) -> Vec<NetworkInfo> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.registry
+            .networks
+            .values()
+            .map(|state| NetworkInfo {
+                name: state.config.name.clone(),
+                transport: state.config.transport.clone(),
+                vni: state.config.vni,
+                ip_interface: state.config.interface.ip.name(),
+                io_interface: state.config.interface.io.name(),
+                up: state.up.load(Relaxed),
+                transport_up: state.transport.stats.up.load(Relaxed),
+                restarts: state.stats.network_restarts.load(Relaxed),
+                last_error: state.last_error.read().unwrap().clone(),
             })
             .collect()
     }
 
-    async fn get_stats(self, _: Context) -> StatsInfo {
+    async fn get_transports(self, _: Context) -> Vec<TransportInfo> {
         use std::sync::atomic::Ordering::Relaxed;
-        StatsInfo {
-            rx_packets: self.stats.rx_packets.load(Relaxed),
-            rx_bytes: self.stats.rx_bytes.load(Relaxed),
-            rx_drops: self.stats.rx_drops.load(Relaxed),
-            rx_invalid: self.stats.rx_invalid.load(Relaxed),
-            tx_packets: self.stats.tx_packets.load(Relaxed),
-            tx_bytes: self.stats.tx_bytes.load(Relaxed),
-            tx_errors: self.stats.tx_errors.load(Relaxed),
-            tx_no_route: self.stats.tx_no_route.load(Relaxed),
-            tx_chan_drops: self.stats.tx_chan_drops.load(Relaxed),
-            tx_syscalls: self.stats.tx_syscalls.load(Relaxed),
-            tx_batch_calls: self.stats.tx_batch_calls.load(Relaxed),
-            tx_batch_packets: self.stats.tx_batch_packets.load(Relaxed),
-            tx_max_batch: self.stats.tx_max_batch.load(Relaxed),
-            transport_rebinds: self.stats.transport_rebinds.load(Relaxed),
-            transport_up: self.stats.transport_up.load(Relaxed),
-        }
+        self.registry
+            .transports
+            .iter()
+            .map(|(name, state)| TransportInfo {
+                name: name.clone(),
+                listen: state.config.listen.to_string(),
+                underlay_interface: state.config.underlay_interface.clone(),
+                up: state.stats.up.load(Relaxed),
+                rebinds: state.stats.rebinds.load(Relaxed),
+                rx_invalid: state.stats.rx_invalid.load(Relaxed),
+                rx_drops: state.stats.rx_drops.load(Relaxed),
+                rx_unknown_vni: state.stats.rx_unknown_vni.load(Relaxed),
+            })
+            .collect()
+    }
+
+    async fn get_fdb(self, _: Context, network: Option<String>) -> Result<FdbInfo, String> {
+        let state = self.registry.network(network.as_deref())?;
+        Ok(FdbInfo {
+            unicast: state
+                .fdb
+                .unicast
+                .iter()
+                .map(|(mac, dst)| FdbUnicastEntry {
+                    mac: config::format_mac(mac).to_string(),
+                    dst: dst.to_string(),
+                })
+                .collect(),
+            bum: state
+                .fdb
+                .bum
+                .iter()
+                .map(|dst| FdbBumEntry {
+                    dst: dst.to_string(),
+                })
+                .collect(),
+        })
+    }
+
+    async fn get_learned(
+        self,
+        _: Context,
+        network: Option<String>,
+    ) -> Result<Vec<LearnedEntry>, String> {
+        let state = self.registry.network(network.as_deref())?;
+        let table = state.fdb.learned.read().unwrap();
+        Ok(table
+            .iter()
+            .map(|(mac, (peer, ts))| LearnedEntry {
+                mac: config::format_mac(mac).to_string(),
+                peer_ip: peer.to_string(),
+                age_secs: ts.elapsed().as_secs(),
+            })
+            .collect())
+    }
+
+    async fn get_stats(self, _: Context, network: Option<String>) -> Result<StatsInfo, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let state = self.registry.network(network.as_deref())?;
+        let stats = &state.stats;
+        Ok(StatsInfo {
+            rx_packets: stats.rx_packets.load(Relaxed),
+            rx_bytes: stats.rx_bytes.load(Relaxed),
+            rx_drops: stats.rx_drops.load(Relaxed),
+            rx_invalid: stats.rx_invalid.load(Relaxed),
+            tx_packets: stats.tx_packets.load(Relaxed),
+            tx_bytes: stats.tx_bytes.load(Relaxed),
+            tx_errors: stats.tx_errors.load(Relaxed),
+            tx_no_route: stats.tx_no_route.load(Relaxed),
+            tx_chan_drops: stats.tx_chan_drops.load(Relaxed),
+            tx_syscalls: stats.tx_syscalls.load(Relaxed),
+            tx_batch_calls: stats.tx_batch_calls.load(Relaxed),
+            tx_batch_packets: stats.tx_batch_packets.load(Relaxed),
+            tx_max_batch: stats.tx_max_batch.load(Relaxed),
+            transport_rebinds: state.transport.stats.rebinds.load(Relaxed),
+            transport_up: state.transport.stats.up.load(Relaxed),
+            rx_chan_drops: stats.rx_chan_drops.load(Relaxed),
+            tx_stale_drops: stats.tx_stale_drops.load(Relaxed),
+            network_restarts: stats.network_restarts.load(Relaxed),
+        })
     }
 }
 
@@ -213,8 +293,7 @@ pub fn bind(path: &Path) -> std::io::Result<(tokio::net::UnixListener, SocketGua
 
 pub async fn serve(
     listener: tokio::net::UnixListener,
-    fdb: Arc<Fdb>,
-    stats: Arc<TunnelStats>,
+    registry: Arc<Registry>,
 ) -> std::io::Result<()> {
     let mut incoming = tarpc::serde_transport::unix::listen_on(
         listener,
@@ -228,8 +307,7 @@ pub async fn serve(
                 tracing::debug!("inspect client connected");
 
                 let server = InspectServer {
-                    fdb: Arc::clone(&fdb),
-                    stats: Arc::clone(&stats),
+                    registry: registry.clone(),
                 };
                 let channel = tarpc::server::BaseChannel::with_defaults(transport);
                 tokio::spawn(channel.execute(server.serve()).for_each(|resp| {
@@ -272,6 +350,72 @@ mod socket_tests {
         drop(listener);
         drop(guard);
         assert!(!path.exists());
+        std::fs::remove_file(directory.join("inspect.sock.lock")).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+    #[tokio::test]
+    async fn management_rpc_lists_networks_and_requires_unambiguous_selection() {
+        let config: crate::config::Config =
+            serde_yaml::from_str(include_str!("../vxlan-feth-multi-example.yaml")).unwrap();
+        config.validate().unwrap();
+        let registry = Arc::new(Registry::new(&config));
+        registry.networks["lan-a"]
+            .stats
+            .rx_packets
+            .store(7, std::sync::atomic::Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!("vxlan-rpc-test-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("inspect.sock");
+        let (listener, guard) = bind(&path).unwrap();
+        let task = tokio::spawn(serve(listener, registry));
+        let client = connect(&path).await.unwrap();
+        let networks = client
+            .get_networks(tarpc::context::current())
+            .await
+            .unwrap();
+        assert_eq!(
+            networks
+                .iter()
+                .map(|info| info.name.as_str())
+                .collect::<Vec<_>>(),
+            ["lan-a", "lan-b"]
+        );
+        assert!(
+            client
+                .get_stats(tarpc::context::current(), None)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            client
+                .get_stats(tarpc::context::current(), Some("lan-a".into()))
+                .await
+                .unwrap()
+                .unwrap()
+                .rx_packets,
+            7
+        );
+        assert_eq!(
+            client
+                .get_stats(tarpc::context::current(), Some("lan-b".into()))
+                .await
+                .unwrap()
+                .unwrap()
+                .rx_packets,
+            0
+        );
+        assert!(
+            client
+                .get_fdb(tarpc::context::current(), Some("missing".into()))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        task.abort();
+        let _ = task.await;
+        drop(client);
+        drop(guard);
         std::fs::remove_file(directory.join("inspect.sock.lock")).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }

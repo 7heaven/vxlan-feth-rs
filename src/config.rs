@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, HashSet},
     fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -9,13 +10,190 @@ use serde::Deserialize;
 
 /// Top-level configuration loaded from YAML.
 #[derive(Debug, Clone, Deserialize)]
-pub struct Config {
+#[serde(deny_unknown_fields)]
+pub struct LegacyConfig {
     pub server: ServerConfig,
     /// Optional end-to-end probe through the overlay, independent of DHCP.
     pub health: Option<HealthConfig>,
     pub interface: InterfaceConfig,
     #[serde(default)]
     pub fdb: Vec<FdbEntry>,
+}
+
+/// Normalized configuration used by the runtime. Old single-network YAML is accepted.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "ConfigFile")]
+pub struct Config {
+    pub api: PathBuf,
+    pub transports: BTreeMap<String, TransportConfig>,
+    pub networks: Vec<NetworkConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportConfig {
+    pub listen: SocketAddr,
+    pub underlay_interface: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NetworkConfig {
+    pub name: String,
+    pub transport: String,
+    pub vni: u32,
+    pub interface: InterfaceConfig,
+    pub health: Option<HealthConfig>,
+    #[serde(default)]
+    pub fdb: Vec<FdbEntry>,
+    #[serde(flatten)]
+    pub forwarding: ForwardingConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MultiConfig {
+    api: Option<PathBuf>,
+    transports: BTreeMap<String, TransportConfig>,
+    networks: Vec<NetworkConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ConfigFile {
+    Legacy(Box<LegacyConfig>),
+    Multi(MultiConfig),
+}
+
+impl From<ConfigFile> for Config {
+    fn from(file: ConfigFile) -> Self {
+        match file {
+            ConfigFile::Legacy(legacy) => Self {
+                api: legacy.api_path(),
+                transports: BTreeMap::from([(
+                    "default".into(),
+                    TransportConfig {
+                        listen: legacy.server.listen,
+                        underlay_interface: legacy.server.underlay_interface,
+                    },
+                )]),
+                networks: vec![NetworkConfig {
+                    name: "default".into(),
+                    transport: "default".into(),
+                    vni: legacy.server.vni,
+                    forwarding: legacy.server.forwarding,
+                    interface: legacy.interface,
+                    health: legacy.health,
+                    fdb: legacy.fdb,
+                }],
+            },
+            ConfigFile::Multi(multi) => Self {
+                api: multi
+                    .api
+                    .unwrap_or_else(|| PathBuf::from("/var/run/vxlan-feth/control.sock")),
+                transports: multi.transports,
+                networks: multi.networks,
+            },
+        }
+    }
+}
+
+impl Config {
+    pub fn api_path(&self) -> PathBuf {
+        self.api.clone()
+    }
+
+    pub fn from_file(path: impl AsRef<Path>) -> io::Result<Self> {
+        let config: Self = serde_yaml::from_str(&std::fs::read_to_string(path)?)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        let fail = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        if self.transports.is_empty() || self.networks.is_empty() {
+            return Err(fail("at least one transport and network are required"));
+        }
+        let mut names = HashSet::new();
+        let mut vnis = HashSet::new();
+        let mut units = HashSet::new();
+        for network in &self.networks {
+            if !valid_name(&network.name) || !names.insert(&network.name) {
+                return Err(fail(
+                    "network names must be unique ASCII identifiers (letters, digits, - or _)",
+                ));
+            }
+            let transport = self
+                .transports
+                .get(&network.transport)
+                .ok_or_else(|| fail("network references an unknown transport"))?;
+            if !vnis.insert((&network.transport, network.vni)) {
+                return Err(fail("VNI must be unique within a transport"));
+            }
+            for unit in [network.interface.ip.unit, network.interface.io.unit] {
+                if !units.insert(unit) {
+                    return Err(fail("feth units must be unique across all networks"));
+                }
+            }
+            LegacyConfig {
+                server: ServerConfig {
+                    listen: transport.listen,
+                    underlay_interface: transport.underlay_interface.clone(),
+                    vni: network.vni,
+                    api: Some(self.api.to_string_lossy().into_owned()),
+                    forwarding: network.forwarding.clone(),
+                },
+                interface: network.interface.clone(),
+                health: network.health.clone(),
+                fdb: network.fdb.clone(),
+            }
+            .validate()?;
+        }
+        let transports: Vec<_> = self.transports.iter().collect();
+        for (i, (name, transport)) in transports.iter().enumerate() {
+            if !valid_name(name) {
+                return Err(fail("invalid transport name"));
+            }
+            if let Some(underlay) = &transport.underlay_interface
+                && self.networks.iter().any(|network| {
+                    underlay == &network.interface.ip.name()
+                        || underlay == &network.interface.io.name()
+                })
+            {
+                return Err(fail(
+                    "an overlay feth cannot be used as any transport's underlay",
+                ));
+            }
+            if !self
+                .networks
+                .iter()
+                .any(|network| &network.transport == *name)
+            {
+                return Err(fail("each transport must be referenced by a network"));
+            }
+            for (_, other) in &transports[..i] {
+                if transport.listen.port() == other.listen.port()
+                    && transport.listen.is_ipv4() == other.listen.is_ipv4()
+                    && (transport.listen.ip() == other.listen.ip()
+                        || transport.listen.ip().is_unspecified()
+                        || other.listen.ip().is_unspecified())
+                {
+                    return Err(fail(
+                        "transport listen addresses overlap; share one transport for different VNIs",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 /// Consecutive failed overlay probes request a clean worker restart.
@@ -51,6 +229,18 @@ pub struct ServerConfig {
     pub listen: SocketAddr,
     /// Underlay interface carrying VXLAN UDP, independent of any VPN software.
     pub underlay_interface: Option<String>,
+    /// 24-bit VXLAN Network Identifier.
+    pub vni: u32,
+    /// Inspect API unix socket path (e.g. "/tmp/vxlan-feth.sock").
+    /// Defaults to /var/run/vxlan-feth/feth<IP-side unit>.sock.
+    pub api: Option<String>,
+    #[serde(flatten)]
+    pub forwarding: ForwardingConfig,
+}
+
+/// Settings belonging to one isolated L2 network, not to the shared UDP socket.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForwardingConfig {
     /// Destination port for dynamically discovered VTEPs (not their source port).
     #[serde(default = "default_destination_port")]
     pub destination_port: u16,
@@ -63,16 +253,17 @@ pub struct ServerConfig {
     pub max_learned: usize,
     #[serde(default = "default_ageing_time")]
     pub ageing_time_secs: u64,
-    /// 24-bit VXLAN Network Identifier.
-    pub vni: u32,
-    /// Inspect API unix socket path (e.g. "/tmp/vxlan-feth.sock").
-    /// Defaults to /var/run/vxlan-feth/feth<IP-side unit>.sock.
-    pub api: Option<String>,
     /// BPF→TX channel capacity. Defaults to 2048.
     pub bpf_channel_cap: Option<usize>,
     /// Maximum frames/datagrams per TX batch (1 disables batching).
     #[serde(default = "default_tx_batch_size")]
     pub tx_batch_size: usize,
+    /// Independent bounded decapsulation queue.
+    #[serde(default = "default_channel_cap")]
+    pub rx_channel_cap: usize,
+}
+fn default_channel_cap() -> usize {
+    2048
 }
 
 fn default_destination_port() -> u16 {
@@ -115,9 +306,22 @@ pub struct FethSideConfig {
     pub address6: Option<String>,
     /// MTU for this interface.
     pub mtu: u32,
+    /// Initial DHCP address wait and maximum retry wait (monotonic seconds).
+    #[serde(default = "default_dhcp_timeout")]
+    pub dhcp_timeout_secs: u64,
+    #[serde(default = "default_dhcp_retry_max")]
+    pub dhcp_retry_max_secs: u64,
     /// MAC address (e.g. "02:aa:bb:cc:dd:ee"). Random if omitted.
     #[serde(default, deserialize_with = "deserialize_optional_mac")]
     pub mac: Option<MacAddr>,
+}
+
+fn default_dhcp_timeout() -> u64 {
+    120
+}
+
+fn default_dhcp_retry_max() -> u64 {
+    300
 }
 
 /// A forwarding database entry mapping a MAC address to a remote VTEP.
@@ -151,7 +355,7 @@ pub enum Ipv6Mode {
     Automatic,
 }
 
-impl Config {
+impl LegacyConfig {
     pub fn api_path(&self) -> PathBuf {
         self.server.api.as_ref().map_or_else(
             || {
@@ -164,14 +368,6 @@ impl Config {
         )
     }
 
-    pub fn from_file(path: impl AsRef<Path>) -> io::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
-        let config: Self = serde_yaml::from_str(&content)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        config.validate()?;
-        Ok(config)
-    }
-
     /// Validate before creating interfaces or binding sockets.
     pub fn validate(&self) -> io::Result<()> {
         let fail = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
@@ -179,15 +375,16 @@ impl Config {
         if server.vni > 0x00ff_ffff {
             return Err(fail("vni must fit in 24 bits"));
         }
-        if server.listen.port() == 0 || server.destination_port == 0 {
+        if server.listen.port() == 0 || server.forwarding.destination_port == 0 {
             return Err(fail("listen and destination ports must be nonzero"));
         }
-        if !(1..=64).contains(&server.tx_batch_size) {
+        if !(1..=64).contains(&server.forwarding.tx_batch_size) {
             return Err(fail("tx_batch_size must be 1..=64"));
         }
-        if server.bpf_channel_cap == Some(0)
-            || server.max_learned == 0
-            || server.ageing_time_secs == 0
+        if server.forwarding.bpf_channel_cap == Some(0)
+            || server.forwarding.rx_channel_cap == 0
+            || server.forwarding.max_learned == 0
+            || server.forwarding.ageing_time_secs == 0
         {
             return Err(fail(
                 "queue capacity, max_learned and ageing_time_secs must be nonzero",
@@ -273,6 +470,14 @@ impl InterfaceConfig {
             return Err(fail("feth pair MTUs must match"));
         }
         let ip = &self.ip;
+        if ip.dhcp_timeout_secs == 0
+            || ip.dhcp_retry_max_secs < ip.dhcp_timeout_secs
+            || ip.dhcp_retry_max_secs > 86_400
+        {
+            return Err(fail(
+                "DHCP wait must be nonzero and <= retry maximum <= 86400 seconds",
+            ));
+        }
         match (ip.ipv4_mode(), ip.address.as_deref()) {
             (Ipv4Mode::Static, Some(_)) => {
                 ip.parse_address()?;
@@ -389,7 +594,7 @@ where
 mod tests {
     use super::*;
 
-    fn config() -> Config {
+    fn config() -> LegacyConfig {
         serde_yaml::from_str(
             r"
 server: {listen: '0.0.0.0:4789', vni: 100, underlay_interface: en0}
@@ -414,12 +619,26 @@ interface:
     }
 
     #[test]
+    fn dhcp_wait_defaults_and_limits_are_validated() {
+        let mut cfg = config();
+        assert_eq!(cfg.interface.ip.dhcp_timeout_secs, 120);
+        assert_eq!(cfg.interface.ip.dhcp_retry_max_secs, 300);
+        cfg.interface.ip.dhcp_timeout_secs = 0;
+        assert!(cfg.validate().is_err());
+        cfg.interface.ip.dhcp_timeout_secs = 301;
+        assert!(cfg.validate().is_err());
+        cfg.interface.ip.dhcp_timeout_secs = 5;
+        cfg.interface.ip.dhcp_retry_max_secs = 10;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
     fn rejects_invalid_values_before_startup() {
         let mut cfg = config();
         cfg.server.vni = 0x0100_0000;
         assert!(cfg.validate().is_err());
         cfg = config();
-        cfg.server.bpf_channel_cap = Some(0);
+        cfg.server.forwarding.bpf_channel_cap = Some(0);
         assert!(cfg.validate().is_err());
         cfg = config();
         cfg.interface.ip.address = Some("10.0.0.1/33".into());
@@ -447,5 +666,96 @@ interface:
         cfg.interface.ip.address = None;
         cfg.interface.ip.address6 = Some("fd00::2/129".into());
         assert!(cfg.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod multi_tests {
+    use super::*;
+
+    fn config() -> Config {
+        serde_yaml::from_str(
+            r"
+transports:
+  uplink: {listen: '127.0.0.1:4789', underlay_interface: lo0}
+networks:
+  - name: a
+    transport: uplink
+    vni: 100
+    interface:
+      io: {unit: 101, mtu: 1450}
+      ip: {unit: 100, mtu: 1450}
+  - name: b
+    transport: uplink
+    vni: 200
+    interface:
+      io: {unit: 201, mtu: 1450}
+      ip: {unit: 200, mtu: 1450}
+",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn legacy_config_preserves_settings_and_socket_path() {
+        let config: Config =
+            serde_yaml::from_str(include_str!("../vxlan-feth-example.yaml")).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.networks.len(), 1);
+        assert_eq!(config.networks[0].name, "default");
+        assert_eq!(config.networks[0].vni, 100);
+        assert!(config.networks[0].forwarding.restrict_peers);
+        assert_eq!(
+            config.api_path(),
+            PathBuf::from("/var/run/vxlan-feth/feth100.sock")
+        );
+    }
+
+    #[test]
+    fn shared_port_accepts_distinct_vnis_but_rejects_duplicate_vni_or_units() {
+        let mut cfg = config();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.api_path(),
+            PathBuf::from("/var/run/vxlan-feth/control.sock")
+        );
+        cfg.networks[1].vni = 100;
+        assert!(cfg.validate().unwrap_err().to_string().contains("VNI"));
+        cfg = config();
+        cfg.networks[1].interface.io.unit = 100;
+        assert!(cfg.validate().unwrap_err().to_string().contains("feth"));
+        cfg = config();
+        cfg.networks[1].name = "a".into();
+        assert!(cfg.validate().is_err());
+        cfg = config();
+        cfg.networks[1].transport = "missing".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn same_vni_on_distinct_transports_is_valid_but_overlapping_listeners_are_not() {
+        let mut cfg = config();
+        let other = TransportConfig {
+            listen: "127.0.0.1:4790".parse().unwrap(),
+            underlay_interface: Some("lo0".into()),
+        };
+        cfg.transports.insert("other".into(), other);
+        cfg.networks[1].transport = "other".into();
+        cfg.networks[1].vni = 100;
+        cfg.validate().unwrap();
+        cfg.transports.get_mut("other").unwrap().listen = "0.0.0.0:4789".parse().unwrap();
+        assert!(cfg.validate().unwrap_err().to_string().contains("overlap"));
+    }
+
+    #[test]
+    fn mixed_configuration_formats_and_zero_rx_capacity_are_rejected() {
+        let mut cfg = config();
+        cfg.networks[0].forwarding.rx_channel_cap = 0;
+        assert!(cfg.validate().is_err());
+        let mixed = format!(
+            "{}\ntransports: {{}}\nnetworks: []",
+            include_str!("../vxlan-feth-example.yaml")
+        );
+        assert!(serde_yaml::from_str::<Config>(&mixed).is_err());
     }
 }

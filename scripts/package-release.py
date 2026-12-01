@@ -80,7 +80,7 @@ def main():
             shutil.copy2(binary, executable)
             # Sign after lipo/copy, before checksums. This also covers Intel binaries.
             subprocess.run(["codesign", "--force", "--sign", "-", str(executable)], check=True)
-            for filename in ["README.md", "LICENSE", "vxlan-feth-example.yaml"]:
+            for filename in ["README.md", "LICENSE", "vxlan-feth-example.yaml", "vxlan-feth-multi-example.yaml"]:
                 shutil.copy2(ROOT / filename, bundle / filename)
             (bundle / "build-info.json").write_text(json.dumps({**build_info, "architecture": architecture}, indent=2) + "\n")
             archive = output / (bundle_name + ".tar.gz")

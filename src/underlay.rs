@@ -23,11 +23,12 @@ impl Received {
     }
 }
 
-#[derive(Debug)]
 pub struct Underlay {
     name: Option<String>,
     index: Option<u32>,
     local: IpAddr,
+    identity: Option<InterfaceIdentity>,
+    events: Option<crate::link_events::LinkEvents>,
 }
 
 pub fn interface_index(name: &str) -> io::Result<u32> {
@@ -47,9 +48,121 @@ pub fn interface_index(name: &str) -> io::Result<u32> {
     }
 }
 
+// Darwin can reuse an interface index immediately after detach. Link address,
+// MTU and last link-change time catch a replacement even when the name/index match.
+#[derive(Debug, PartialEq, Eq)]
+struct InterfaceIdentity {
+    index: u32,
+    address: Vec<u8>,
+    mtu: u32,
+    last_change: (i32, i32),
+}
+
+struct InterfaceList(*mut libc::ifaddrs);
+impl InterfaceList {
+    fn read() -> io::Result<Self> {
+        let mut head = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&raw mut head) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(head))
+    }
+}
+impl Drop for InterfaceList {
+    fn drop(&mut self) {
+        unsafe {
+            libc::freeifaddrs(self.0);
+        }
+    }
+}
+
+pub(crate) fn interface_is_up(name: &str) -> io::Result<bool> {
+    let interfaces = InterfaceList::read()?;
+    let mut current = interfaces.0;
+    while !current.is_null() {
+        // The list owns all entries until this function returns.
+        let entry = unsafe { &*current };
+        if !entry.ifa_name.is_null()
+            && unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_bytes() == name.as_bytes()
+        {
+            return Ok(entry.ifa_flags & libc::IFF_UP as u32 != 0);
+        }
+        current = entry.ifa_next;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "overlay interface disappeared",
+    ))
+}
+
+fn interface_identity(name: &str) -> io::Result<InterfaceIdentity> {
+    let list = InterfaceList::read()?;
+    let mut current = list.0;
+    while !current.is_null() {
+        // All pointers remain owned by the live getifaddrs list.
+        let entry = unsafe { &*current };
+        let matches =
+            unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_bytes() == name.as_bytes();
+        if matches
+            && !entry.ifa_addr.is_null()
+            && i32::from(unsafe { (*entry.ifa_addr).sa_family }) == libc::AF_LINK
+        {
+            if entry.ifa_flags & libc::IFF_UP as u32 == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    format!("underlay {name} is down"),
+                ));
+            }
+            let link = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_dl>() };
+            let offset =
+                std::mem::offset_of!(libc::sockaddr_dl, sdl_data) + usize::from(link.sdl_nlen);
+            let length = usize::from(link.sdl_alen);
+            let address = if offset + length <= usize::from(link.sdl_len) {
+                // sockaddr_dl has variable-length trailing storage; do not index
+                // libc's fixed sdl_data array when a long interface name is used.
+                unsafe {
+                    std::slice::from_raw_parts(entry.ifa_addr.cast::<u8>().add(offset), length)
+                }
+                .to_vec()
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid link address length",
+                ));
+            };
+            let (mtu, last_change) = if entry.ifa_data.is_null() {
+                (0, (0, 0))
+            } else {
+                let data = unsafe { &*entry.ifa_data.cast::<libc::if_data>() };
+                (
+                    data.ifi_mtu,
+                    (data.ifi_lastchange.tv_sec, data.ifi_lastchange.tv_usec),
+                )
+            };
+            return Ok(InterfaceIdentity {
+                index: interface_index(name)?,
+                address,
+                mtu,
+                last_change,
+            });
+        }
+        current = entry.ifa_next;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("underlay interface {name} does not exist"),
+    ))
+}
+
 impl Underlay {
     pub fn bind(listen: SocketAddr, name: Option<&str>) -> io::Result<(UdpSocket, Self)> {
-        let index = name.map(interface_index).transpose()?;
+        // Subscribe before taking a snapshot/binding so a rapid detach/attach
+        // cannot disappear between two identical interface snapshots.
+        let events = name
+            .map(|_| crate::link_events::LinkEvents::new())
+            .transpose()?;
+        let identity = name.map(interface_identity).transpose()?;
+        let index = identity.as_ref().map(|identity| identity.index);
         let socket = Socket::new(
             if listen.is_ipv4() {
                 Domain::IPV4
@@ -108,6 +221,8 @@ impl Underlay {
             name: name.map(str::to_owned),
             index,
             local: listen.ip(),
+            identity,
+            events,
         };
         underlay.check()?;
         tracing::info!(?name, ?index, %listen, "underlay UDP socket ready");
@@ -116,11 +231,11 @@ impl Underlay {
 
     fn check(&self) -> io::Result<()> {
         if let Some(name) = &self.name
-            && Some(interface_index(name)?) != self.index
+            && Some(interface_identity(name)?) != self.identity
         {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
-                "underlay interface was recreated; socket must be rebound",
+                "underlay interface identity or link state changed; socket must be rebound",
             ));
         }
         if !self.local.is_unspecified() && !has_address(self.name.as_deref(), self.local)? {
@@ -133,10 +248,20 @@ impl Underlay {
     }
 
     pub async fn monitor(&self) -> io::Result<()> {
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
-        loop {
-            interval.tick().await;
-            self.check()?;
+        let polling = async {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                interval.tick().await;
+                self.check()?;
+            }
+        };
+        if let (Some(events), Some(name)) = (&self.events, &self.name) {
+            tokio::select! {
+                result = polling => result,
+                result = events.monitor(name) => result,
+            }
+        } else {
+            polling.await
         }
     }
 
@@ -208,7 +333,7 @@ fn recv_packet(fd: std::os::fd::RawFd, buffer: &mut [u8]) -> io::Result<Received
     })
 }
 
-fn has_address(name: Option<&str>, expected: IpAddr) -> io::Result<bool> {
+pub(crate) fn has_address(name: Option<&str>, expected: IpAddr) -> io::Result<bool> {
     let mut head = std::ptr::null_mut();
     // Safety: getifaddrs initializes the linked list, which is freed after iteration.
     if unsafe { libc::getifaddrs(&raw mut head) } != 0 {
@@ -279,6 +404,7 @@ mod tests {
             assert_eq!(packet.interface, Some(interface_index("lo0").unwrap()));
             assert!(underlay.accepts(&packet));
             assert!(!packet.accepted_on(Some(u32::MAX)));
+            underlay.check().unwrap(); // traffic counters must not alter link identity
         }
     }
 

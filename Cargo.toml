@@ -30,7 +30,7 @@ tarpc = { version = "0.37", features = [
 ] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["test-util", "io-util"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

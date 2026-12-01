@@ -58,7 +58,7 @@ where
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
-                    "overlay target {target} failed {misses} probes; requesting supervised restart"
+                    "overlay target {target} failed {misses} probes; requesting network recovery"
                 ),
             ));
         }

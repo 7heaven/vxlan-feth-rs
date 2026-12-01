@@ -1,3 +1,5 @@
+# Legacy single-network format, still supported as network "default".
+# For multiple VNIs sharing one UDP port, use vxlan-feth-multi-example.yaml.
 server:
   # Interface carrying UDP delivered to this Mac; no VPN integration.
   underlay_interface: en0
@@ -36,7 +38,7 @@ fdb:
 
 # Optional end-to-end watchdog; requires overlay IPv4/IPv6 enabled above.
 # Choose a target known to answer ICMP through this feth, independent of DHCP.
-# Repeated failures exit the worker so a supervisor such as launchd restarts it.
+# Repeated failures recreate this network; a shared transport outage pauses probing.
 # health:
 #   target: "10.0.0.1"
 #   interval_secs: 10
